@@ -31,7 +31,7 @@ KEEP_PERIODS = ("last", "hourly", "daily", "weekly", "monthly", "yearly")
 class Retention:
     mode: str
     scope_tag: Optional[str]
-    keep_counts: dict[str, int]
+    keep_counts: dict[str, int | str]
     keep_tags: list[str]
 
 
@@ -88,8 +88,10 @@ def load_retention(data):
         key = f"keep_{period}"
         if key in data:
             count = data[key]
-            if type(count) is not int or count < 1:
-                raise BackupError(f"retention.{key} must be a positive integer.")
+            unlimited = period != "last" and count == "unlimited"
+            if not unlimited and (type(count) is not int or count < 1):
+                allowed = "a positive integer" if period == "last" else "a positive integer or 'unlimited'"
+                raise BackupError(f"retention.{key} must be {allowed}.")
             counts[period] = count
     tags = data.get("keep_tags", [])
     if not isinstance(tags, list) or any(

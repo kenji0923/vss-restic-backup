@@ -149,6 +149,7 @@ class BackupCliTests(unittest.TestCase):
                 "scope_tag": "project",
                 "keep_last": 3,
                 "keep_monthly": 12,
+                "keep_yearly": "unlimited",
                 "keep_tags": ["archive"],
             },
         )
@@ -160,13 +161,14 @@ class BackupCliTests(unittest.TestCase):
         self.assertNotIn("--prune", args)
         for switch, value in (
             ("--host", "test-host"), ("--tag", "project"), ("--keep-last", "3"),
-            ("--keep-monthly", "12"), ("--keep-tag", "archive"),
+            ("--keep-monthly", "12"), ("--keep-yearly", "unlimited"), ("--keep-tag", "archive"),
         ):
             self.assert_value(args, [switch], value)
 
     def test_policy_requires_scope_and_positive_counts(self):
         base = {"mode": "policy", "scope_tag": "project", "keep_last": 3}
         for changes in ({"scope_tag": ""}, {"keep_last": True}, {"keep_last": 0},
+                        {"keep_last": "unlimited"}, {"keep_yearly": "unlimitted"},
                         {"scope_tag": "project,unrelated"}):
             with self.subTest(changes=changes):
                 self.config["retention"] = base | changes

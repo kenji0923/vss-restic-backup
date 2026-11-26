@@ -140,16 +140,17 @@ managed copy plus the repository password for long-term recovery.
 
 For selective retention, give the profile a stable `scope_tag` that is unique
 within the repository. The runner adds it to new backups. This example keeps
-14 daily, 8 weekly and 12 monthly restore points, and keeps every snapshot with
-the `archive` protection tag.
+7 daily, 4 weekly and 12 monthly restore points, the latest snapshot from every
+year with a backup, and every snapshot with the `archive` protection tag.
 
 ```json
 "retention": {
   "mode": "policy",
   "scope_tag": "workstation-project",
-  "keep_daily": 14,
-  "keep_weekly": 8,
+  "keep_daily": 7,
+  "keep_weekly": 4,
   "keep_monthly": 12,
+  "keep_yearly": "unlimited",
   "keep_tags": ["archive"]
 }
 ```
@@ -157,9 +158,12 @@ the `archive` protection tag.
 Use the same `scope_tag` and `host` across runs. You can set a `scope_tag` in
 `forever` mode to identify those backups before changing policy later. When a
 scope tag is first introduced, existing snapshots without that tag stay outside
-the policy. The counts are positive integers. `keep_last`, `keep_hourly` and
-`keep_yearly` are also available. A snapshot is retained if it satisfies any
-configured rule. To pin an existing snapshot in this scope, run
+the policy. Use a positive integer for any count. Calendar rules from
+`keep_hourly` through `keep_yearly` also accept `"unlimited"` to keep the
+latest snapshot in every period that has a backup. A snapshot is retained
+if it satisfies any configured rule. Use `forever` for every backup time, or
+pin selected snapshots to keep files that may be absent from later restore
+points. To pin an existing snapshot in this scope, run
 `restic -r REPOSITORY --password-file PASSWORD_FILE tag --add archive SNAPSHOT_ID`.
 Use the new ID shown by `restic snapshots` for later restores.
 
