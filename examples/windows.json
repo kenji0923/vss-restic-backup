@@ -1,0 +1,9 @@
+{
+  "snapshot": "vss",
+  "sources": ["D:\\Research Data", "D:\\Project Files"],
+  "repository": "rclone:research-drive:backups/workstation-01",
+  "password_file": "C:\\ProgramData\\restic-backup\\repository.pw",
+  "restic": "C:\\Users\\BackupUser\\scoop\\shims\\restic.exe",
+  "log_directory": "C:\\ProgramData\\restic-backup\\logs",
+  "tags": ["workstation"]
+}

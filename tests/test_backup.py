@@ -1,0 +1,246 @@
+"""Offline tests for the backup command using a fake restic executable."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+BACKUP = Path(os.environ.get("RESTIC_BACKUP_SCRIPT", Path(__file__).resolve().parents[1] / "backup.py"))
+
+spec = importlib.util.spec_from_file_location("backup", BACKUP)
+backup = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = backup
+spec.loader.exec_module(backup)
+
+FAKE_RESTIC = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+record = {
+    "args": sys.argv[1:],
+    "repository": os.getenv("RESTIC_REPOSITORY"),
+    "password_file": os.getenv("RESTIC_PASSWORD_FILE"),
+}
+with Path(os.environ["FAKE_RESTIC_CALLS"]).open("a", encoding="utf-8") as f:
+    f.write(json.dumps(record) + "\\n")
+if "version" in record["args"] or "--version" in record["args"]:
+    print("restic 0.20.0 compiled with go1.25.0 on linux/amd64")
+    sys.exit(0)
+if "backup" in record["args"]:
+    print(json.dumps({"message_type": "summary", "snapshot_id": "c0ffee12"}))
+sys.exit(int(os.environ.get("FAKE_RESTIC_EXIT", "0")))
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Requires a Linux executable stub")
+class BackupCliTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="snapshot backup tests ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        first = self.root / "first source"
+        second = self.root / "second source"
+        first.mkdir()
+        second.mkdir()
+        password = self.root / "repository password"
+        password.write_text("fake-password-for-test\n", encoding="utf-8")
+        restic = self.root / "fake restic"
+        restic.write_text("#!" + sys.executable + "\n" + FAKE_RESTIC, encoding="utf-8")
+        restic.chmod(0o700)
+        self.calls_path = self.root / "restic calls.jsonl"
+        self.config_path = self.root / "backup profile.json"
+        self.config = {
+            "repository": "rclone:test:backup repository/host",
+            "password_file": str(password),
+            "restic": str(restic),
+            "sources": [str(first), str(second)],
+            "snapshot": "none",
+            "log_directory": str(self.root / "log files"),
+        }
+
+    def run_cli(self, *arguments, native_exit=0):
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("RESTIC_")}
+        env["FAKE_RESTIC_CALLS"] = str(self.calls_path)
+        env["FAKE_RESTIC_EXIT"] = str(native_exit)
+        return subprocess.run(
+            [sys.executable, str(BACKUP), "--config", str(self.config_path), *arguments],
+            env=env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def calls(self):
+        if not self.calls_path.exists():
+            return []
+        return [json.loads(line) for line in self.calls_path.read_text(encoding="utf-8").splitlines()]
+
+    def assert_success(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def one_backup_call(self):
+        calls = self.calls()
+        self.assertFalse(
+            any(set(call["args"]) & {"init", "prune", "forget"} for call in calls),
+            calls,
+        )
+        backups = [call for call in calls if "backup" in call["args"]]
+        self.assertEqual(len(backups), 1, calls)
+        return backups[0]
+
+    def assert_value(self, args, switches, expected):
+        self.assertTrue(
+            any(
+                arg == f"{switch}={expected}"
+                or (arg == switch and args[index + 1:index + 2] == [expected])
+                for switch in switches
+                for index, arg in enumerate(args)
+            ),
+            args,
+        )
+
+    def test_live_backup_passes_arguments_without_splitting_paths(self):
+        self.config.update(host="lab workbench", tags=["weekly", "research data"], excludes=["*.tmp"])
+        result = self.run_cli()
+        self.assert_success(result)
+        call = self.one_backup_call()
+        args = call["args"]
+        for source in self.config["sources"]:
+            self.assertIn(source, args)
+        self.assertNotIn("--use-fs-snapshot", args)
+        self.assertNotIn("--dry-run", args)
+        self.assert_value(args, ["--host"], self.config["host"])
+        for tag in self.config["tags"]:
+            self.assert_value(args, ["--tag"], tag)
+        self.assert_value(args, ["--exclude", "-e"], "*.tmp")
+        if call["repository"] != self.config["repository"]:
+            self.assert_value(args, ["--repo", "--repository", "-r"], self.config["repository"])
+        if call["password_file"] != self.config["password_file"]:
+            self.assert_value(args, ["--password-file", "-p"], self.config["password_file"])
+        self.assertNotIn("fake-password-for-test", result.stdout + result.stderr)
+
+    def test_dry_run_uses_restic_dry_run(self):
+        result = self.run_cli("--dry-run")
+        self.assert_success(result)
+        self.assertIn("--dry-run", self.one_backup_call()["args"])
+
+    def test_partial_backup_is_reported_as_exit_code_three(self):
+        result = self.run_cli(native_exit=3)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.one_backup_call()
+
+    def test_unknown_snapshot_strategy_fails_without_running_restic(self):
+        self.config["snapshot"] = "typo"
+        result = self.run_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
+
+    def test_linux_does_not_accept_vss(self):
+        self.config["snapshot"] = "vss"
+        result = self.run_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
+
+    def test_missing_snapshot_setting_cannot_silently_use_live_data(self):
+        del self.config["snapshot"]
+        result = self.run_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
+
+    def test_missing_source_stops_before_running_restic(self):
+        self.config["sources"].append(str(self.root / "missing source"))
+        result = self.run_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
+
+
+class VssReportTests(unittest.TestCase):
+    def test_requires_confirmation_for_every_source_volume(self):
+        report = backup.VssReport()
+        report.observe(r"successfully created snapshot for [C:\]")
+        with self.assertRaisesRegex(backup.BackupError, "Missing confirmation"):
+            report.verify({"c:\\", "d:\\"})
+        report.observe(r"successfully created snapshot for [D:\]")
+        report.verify({"c:\\", "d:\\"})
+
+    def test_reports_vss_failure_despite_a_success_confirmation(self):
+        report = backup.VssReport()
+        report.observe(r"successfully created snapshot for [C:\]")
+        report.observe(r"VSS error: snapshot failed")
+        with self.assertRaisesRegex(backup.BackupError, "live reads"):
+            report.verify({"c:\\"})
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Tests the Linux snapshot workflow")
+class BtrfsTests(unittest.TestCase):
+    def test_removes_temporary_snapshot_if_restic_cannot_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, stage = root / "source subvolume", root / "snapshots"
+            source.mkdir()
+            stage.mkdir()
+            profile = SimpleNamespace(sources=[source], snapshot="btrfs", btrfs_snapshot_directory=stage)
+
+            original_stat = Path.stat
+
+            def stat_path(path, *args, **kwargs):
+                if path == source:
+                    return SimpleNamespace(st_ino=256)
+                return original_stat(path, *args, **kwargs)
+
+            commands = []
+
+            def run_btrfs(args, **kwargs):
+                commands.append(args)
+                if args[2] == "snapshot":
+                    self.assertEqual(args[3:5], ["-r", str(source)])
+                    Path(args[-1]).mkdir()
+                elif args[2] == "delete":
+                    Path(args[-1]).rmdir()
+
+            with (
+                patch.object(Path, "stat", stat_path),
+                patch.object(backup, "nested_mount", return_value=None),
+                patch.object(backup.shutil, "which", return_value="/usr/sbin/btrfs"),
+                patch.object(backup.subprocess, "run", side_effect=run_btrfs),
+                patch.object(backup, "invoke_restic", side_effect=OSError("restic unavailable")) as restic,
+            ):
+                with self.assertRaisesRegex(OSError, "restic unavailable"):
+                    backup.run_backup(profile, lambda _: None)
+                self.assertEqual(restic.call_args.args[1], ["."])
+                self.assertEqual(restic.call_args.kwargs["cwd"], Path(commands[1][-1]))
+
+            self.assertEqual([args[2] for args in commands], ["show", "snapshot", "delete"])
+            self.assertEqual(commands[1][-1], commands[2][-1])
+            self.assertEqual(list(stage.iterdir()), [])
+
+    def test_nested_subvolume_stub_fails_snapshot_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            stub = snapshot / "nested subvolume"
+            stub.mkdir()
+            original_lstat = Path.lstat
+
+            def lstat(path):
+                if path == stub:
+                    return SimpleNamespace(st_ino=2)
+                return original_lstat(path)
+
+            with patch.object(Path, "lstat", lstat):
+                with self.assertRaisesRegex(backup.BackupError, "Nested Btrfs subvolume"):
+                    backup.scan_nested_subvolumes(snapshot)
+
+
+if __name__ == "__main__":
+    unittest.main()

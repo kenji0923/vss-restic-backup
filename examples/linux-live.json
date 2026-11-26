@@ -1,0 +1,9 @@
+{
+  "snapshot": "none",
+  "sources": ["/srv/research/completed", "/srv/research/reference"],
+  "repository": "/mnt/backup/repositories/research-host",
+  "password_file": "/etc/restic-backup/repository.pw",
+  "restic": "/usr/bin/restic",
+  "log_directory": "/var/log/restic-backup",
+  "tags": ["completed-data"]
+}

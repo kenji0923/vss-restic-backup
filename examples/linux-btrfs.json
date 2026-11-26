@@ -1,0 +1,10 @@
+{
+  "snapshot": "btrfs",
+  "sources": ["/mnt/research/project-data"],
+  "btrfs_snapshot_directory": "/mnt/research/.restic-snapshots",
+  "repository": "sftp:backup-server:/srv/restic/research-host",
+  "password_file": "/etc/restic-backup/repository.pw",
+  "restic": "/usr/bin/restic",
+  "log_directory": "/var/log/restic-backup",
+  "tags": ["research-data"]
+}
