@@ -135,6 +135,44 @@ class BackupCliTests(unittest.TestCase):
         self.assert_success(result)
         self.assertIn("--dry-run", self.one_backup_call()["args"])
 
+    def test_forever_never_invokes_forget(self):
+        self.assert_success(self.run_cli("--retention"))
+        self.config["retention"] = {"mode": "forever"}
+        self.assert_success(self.run_cli("--retention", "--apply"))
+        self.assertEqual(self.calls(), [])
+
+    def test_policy_previews_and_scopes_to_configured_host_and_tag(self):
+        self.config.update(
+            host="test-host",
+            retention={
+                "mode": "policy",
+                "scope_tag": "project",
+                "keep_last": 3,
+                "keep_monthly": 12,
+                "keep_tags": ["archive"],
+            },
+        )
+        self.assert_success(self.run_cli("--retention"))
+        (call,) = self.calls()
+        args = call["args"]
+        self.assertIn("forget", args)
+        self.assertIn("--dry-run", args)
+        self.assertNotIn("--prune", args)
+        for switch, value in (
+            ("--host", "test-host"), ("--tag", "project"), ("--keep-last", "3"),
+            ("--keep-monthly", "12"), ("--keep-tag", "archive"),
+        ):
+            self.assert_value(args, [switch], value)
+
+    def test_policy_requires_scope_and_positive_counts(self):
+        base = {"mode": "policy", "scope_tag": "project", "keep_last": 3}
+        for changes in ({"scope_tag": ""}, {"keep_last": True}, {"keep_last": 0},
+                        {"scope_tag": "project,unrelated"}):
+            with self.subTest(changes=changes):
+                self.config["retention"] = base | changes
+                self.assertNotEqual(self.run_cli("--retention", "--apply").returncode, 0)
+        self.assertEqual(self.calls(), [])
+
     def test_partial_backup_is_reported_as_exit_code_three(self):
         result = self.run_cli(native_exit=3)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)

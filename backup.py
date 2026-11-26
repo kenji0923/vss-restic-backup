@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,17 @@ from typing import Optional
 
 class BackupError(Exception):
     pass
+
+
+KEEP_PERIODS = ("last", "hourly", "daily", "weekly", "monthly", "yearly")
+
+
+@dataclass
+class Retention:
+    mode: str
+    scope_tag: Optional[str]
+    keep_counts: dict[str, int]
+    keep_tags: list[str]
 
 
 @dataclass
@@ -35,6 +47,7 @@ class Profile:
     tags: list[str]
     excludes: list[str]
     btrfs_snapshot_directory: Optional[Path]
+    retention: Retention
 
 
 def absolute_path(value, name):
@@ -46,6 +59,46 @@ def absolute_path(value, name):
 
 def is_inside(path, sources):
     return any(path.is_relative_to(source) for source in sources)
+
+
+def load_retention(data):
+    if not isinstance(data, dict):
+        raise BackupError("retention must be a JSON object.")
+    keep_keys = {f"keep_{period}" for period in KEEP_PERIODS}
+    unknown = data.keys() - keep_keys - {"mode", "scope_tag", "keep_tags"}
+    if unknown:
+        raise BackupError("Unknown retention keys: " + ", ".join(sorted(unknown)))
+    mode = data.get("mode", "forever")
+    if mode not in ("forever", "policy"):
+        raise BackupError("retention.mode must be forever or policy.")
+    scope = data.get("scope_tag")
+    if "scope_tag" in data and (
+        not isinstance(scope, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", scope)
+    ):
+        raise BackupError("retention.scope_tag must be a nonempty tag using letters, digits, ., _, or -.")
+    configured_counts = data.keys() & keep_keys
+    if mode == "forever":
+        if configured_counts or "keep_tags" in data:
+            raise BackupError("Remove keep_* fields for forever retention.")
+        return Retention(mode, scope, {}, [])
+    if not scope or not configured_counts:
+        raise BackupError("Policy retention requires a scope_tag and at least one keep count.")
+    counts = {}
+    for period in KEEP_PERIODS:
+        key = f"keep_{period}"
+        if key in data:
+            count = data[key]
+            if type(count) is not int or count < 1:
+                raise BackupError(f"retention.{key} must be a positive integer.")
+            counts[period] = count
+    tags = data.get("keep_tags", [])
+    if not isinstance(tags, list) or any(
+        not isinstance(tag, str) or not tag.strip() or tag != tag.strip()
+        or "," in tag or "\0" in tag or tag == scope
+        for tag in tags
+    ):
+        raise BackupError("retention.keep_tags must list individual protection tags other than the scope tag.")
+    return Retention(mode, scope, counts, tags)
 
 
 def load_profile(config):
@@ -125,6 +178,7 @@ def load_profile(config):
     return Profile(
         repository, password_file, sources, snapshot, os.path.abspath(restic),
         log_directory, string("host") if "host" in data else None, tags, strings("excludes"), stage,
+        load_retention(data.get("retention", {})),
     )
 
 
@@ -224,28 +278,8 @@ def btrfs_snapshot(profile, log):
             raise BackupError(f"Could not clean up the temporary snapshot at {work}: {error}") from error
 
 
-def invoke_restic(profile, sources, log, *, dry_run=False, cwd=None, vss=None):
-    args = [profile.restic, "-r", profile.repository, "--password-file", str(profile.password_file),
-            "backup", "--verbose=1"]
-    if dry_run:
-        args.append("--dry-run")
-    if profile.host:
-        args.extend(["--host", profile.host])
-    tags = list(profile.tags)
-    if vss is not None:
-        args.append("--use-fs-snapshot")
-    if cwd is not None:
-        # The on-disk staging pathname changes. Stable tree paths and a stable tag
-        # let restic find the parent without using the staging path as a group key.
-        key = hashlib.sha256(os.fsencode(profile.sources[0])).hexdigest()
-        tags.append(f"btrfs-source-{key}")
-        args.extend(["--group-by", "host,tags"])
-    for tag in tags:
-        args.extend(["--tag", tag])
-    for pattern in profile.excludes:
-        args.extend(["--exclude", pattern])
-    args.extend(["--", *map(str, sources)])
-
+def call_restic(profile, command, log, *, cwd=None, observe=None):
+    args = [profile.restic, "-r", profile.repository, "--password-file", str(profile.password_file), *command]
     # The profile specifies both the repository and the password source.
     env = os.environ.copy()
     env.pop("RESTIC_REPOSITORY_FILE", None)
@@ -259,8 +293,8 @@ def invoke_restic(profile, sources, log, *, dry_run=False, cwd=None, vss=None):
         try:
             for line in process.stdout:
                 log(line.rstrip("\r\n"))
-                if vss is not None:
-                    vss.observe(line)
+                if observe is not None:
+                    observe(line)
         except BaseException:
             process.terminate()
             try:
@@ -270,6 +304,39 @@ def invoke_restic(profile, sources, log, *, dry_run=False, cwd=None, vss=None):
             raise
         result = process.wait()
     return result if result >= 0 else 128 - result
+
+
+def btrfs_source_tag(profile):
+    key = hashlib.sha256(os.fsencode(profile.sources[0])).hexdigest()
+    return f"btrfs-source-{key}"
+
+
+def snapshot_host(profile):
+    return profile.host or os.getenv("RESTIC_HOST") or socket.gethostname()
+
+
+def invoke_restic(profile, sources, log, *, dry_run=False, cwd=None, vss=None):
+    args = ["backup", "--verbose=1"]
+    if dry_run:
+        args.append("--dry-run")
+    tags = list(profile.tags)
+    if profile.retention.scope_tag:
+        tags.append(profile.retention.scope_tag)
+        args.extend(["--host", snapshot_host(profile)])
+    elif profile.host:
+        args.extend(["--host", profile.host])
+    if vss is not None:
+        args.append("--use-fs-snapshot")
+    if cwd is not None:
+        # The temporary Btrfs path changes each run.
+        tags.append(btrfs_source_tag(profile))
+        args.extend(["--group-by", "host,tags"])
+    for tag in dict.fromkeys(tags):
+        args.extend(["--tag", tag])
+    for pattern in profile.excludes:
+        args.extend(["--exclude", pattern])
+    args.extend(["--", *map(str, sources)])
+    return call_restic(profile, args, log, cwd=cwd, observe=vss.observe if vss is not None else None)
 
 
 def run_backup(profile, log, *, dry_run=False):
@@ -286,6 +353,26 @@ def run_backup(profile, log, *, dry_run=False):
     return invoke_restic(profile, profile.sources, log, dry_run=dry_run)
 
 
+def run_retention(profile, log, *, apply=False):
+    retention = profile.retention
+    if retention.mode == "forever":
+        log("Forever retention is enabled. All snapshots are kept.")
+        return 0
+    tags = [retention.scope_tag]
+    group = "host,paths"
+    if profile.snapshot == "btrfs":
+        tags.append(btrfs_source_tag(profile))
+        group = "host"
+    args = ["forget", "--host", snapshot_host(profile), "--tag", ",".join(tags), "--group-by", group]
+    if not apply:
+        args.append("--dry-run")
+    for period, count in retention.keep_counts.items():
+        args.extend([f"--keep-{period}", str(count)])
+    for tag in retention.keep_tags:
+        args.extend(["--keep-tag", tag])
+    return call_restic(profile, args, log)
+
+
 def stop(_signal, _frame):
     raise KeyboardInterrupt
 
@@ -293,8 +380,13 @@ def stop(_signal, _frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="Path to a JSON backup profile")
-    parser.add_argument("--dry-run", action="store_true", help="Pass --dry-run to restic backup")
+    parser.add_argument("--retention", action="store_true", help="Preview the configured retention policy")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Pass --dry-run to restic backup")
+    mode.add_argument("--apply", action="store_true", help="Apply retention and remove expired snapshots")
     args = parser.parse_args()
+    if args.apply and not args.retention:
+        parser.error("--apply requires --retention")
     config = args.config.resolve()
     try:
         profile = load_profile(config)
@@ -310,17 +402,23 @@ def main():
                 handle.write(message + "\n")
                 print(message, flush=True)
 
-            log(f"{datetime.now().astimezone().isoformat()} config={config} mode={profile.snapshot} dry_run={args.dry_run}")
+            operation = "retention" if args.retention else "backup"
+            preview = not args.apply if args.retention else args.dry_run
+            log(f"{datetime.now().astimezone().isoformat()} config={config} operation={operation} "
+                f"snapshot={profile.snapshot} dry_run={preview}")
             log(f"Log: {log_path}")
             try:
-                code = run_backup(profile, log, dry_run=args.dry_run)
+                if args.retention:
+                    code = run_retention(profile, log, apply=args.apply)
+                else:
+                    code = run_backup(profile, log, dry_run=args.dry_run)
             except (BackupError, OSError, subprocess.CalledProcessError) as error:
                 log(f"ERROR: {error}")
                 return 1
             except KeyboardInterrupt:
-                log("ERROR: Backup interrupted.")
+                log(f"ERROR: {operation.capitalize()} interrupted.")
                 return 130
-            log(f"restic exit code: {code}")
+            log(f"{operation.capitalize()} exit code: {code}")
             return code
     except (BackupError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

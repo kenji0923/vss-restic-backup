@@ -13,8 +13,9 @@ param(
     [string]$PythonPath,
 
     [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
     [ValidatePattern('^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')]
-    [string]$DailyAt,
+    [string[]]$DailyAt,
 
     [switch]$RunWhenLoggedOff
 )
@@ -46,18 +47,23 @@ $taskPath = '\'
 if (Get-ScheduledTask -TaskPath $taskPath -TaskName $TaskName -ErrorAction SilentlyContinue) {
     throw "Task already exists: $taskPath$TaskName"
 }
-if (-not $PSCmdlet.ShouldProcess("$taskPath$TaskName", "Register daily backup task at $DailyAt")) {
+$times = @($DailyAt | Sort-Object -Unique)
+$schedule = $times -join ', '
+if (-not $PSCmdlet.ShouldProcess("$taskPath$TaskName", "Register daily backup task at $schedule")) {
     return
 }
 
-$time = [DateTime]::ParseExact($DailyAt, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+$triggers = @(foreach ($clockTime in $times) {
+    $time = [DateTime]::ParseExact($clockTime, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    New-ScheduledTaskTrigger -Daily -At $time
+})
 $arguments = '"{0}" --config "{1}"' -f $runner, $profilePath
 $workingDirectory = [System.IO.Path]::GetDirectoryName($runner)
 $options = @{
     TaskName = $TaskName
     TaskPath = $taskPath
     Action = New-ScheduledTaskAction -Execute $python -Argument $arguments -WorkingDirectory $workingDirectory
-    Trigger = New-ScheduledTaskTrigger -Daily -At $time
+    Trigger = $triggers
     Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable
     Description = 'Runs a restic backup using the specified backup profile.'
 }

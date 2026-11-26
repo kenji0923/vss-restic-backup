@@ -13,8 +13,8 @@ SFTP.
 
 Windows defaults to `vss`. Linux requires a mode in the profile. The runner writes
 one log per run and propagates restic's exit code, including exit 3 for an
-incomplete backup. It operates on an existing repository. Repository initialization
-and retention are explicit restic operations. A filesystem snapshot provides a
+incomplete backup. It operates on an existing repository and keeps all restic
+snapshots by default. A filesystem snapshot provides a
 point-in-time view. Applications that are mid-write can require recovery when
 restored. Schedule snapshots of active databases or similar files according to
 the application's backup requirements.
@@ -72,11 +72,13 @@ highest privileges and skips a second instance while it is already running.
 
 ```powershell
 .\Register-BackupTask.ps1 -TaskName 'Restic-Workstation' -Config $profile `
-  -PythonPath 'C:\Path\To\python.exe' -DailyAt '02:45'
+  -PythonPath 'C:\Path\To\python.exe' -DailyAt '02:45','14:45'
 Start-ScheduledTask -TaskName 'Restic-Workstation'
 Get-ScheduledTaskInfo -TaskName 'Restic-Workstation'
 ```
 
+Pass one local time for a daily backup or multiple times for more frequent
+backups. To change an existing task, edit its triggers in Task Scheduler.
 The default task runs while the account is signed in. Add `-RunWhenLoggedOff`
 for Task Scheduler password logon. The prompt asks for the Windows account
 password. For cloud storage use a restic backend or rclone remote available to
@@ -112,6 +114,67 @@ as the account with source, repository and snapshot permissions.
 ExecStart=/usr/bin/python3 /opt/vss-restic-backup/backup.py --config /etc/restic-backup/profile.json
 ```
 
+Set the frequency in the timer's `[Timer]` section. This example runs twice a day
+in local time.
+
+```ini
+[Timer]
+OnCalendar=*-*-* 02:45:00
+OnCalendar=*-*-* 14:45:00
+Persistent=true
+```
+
+## Retention
+
+Backups and retention run as separate commands. To keep all restore points
+indefinitely, use this profile setting. Omitting `retention` has the same effect.
+
+```json
+"retention": {"mode": "forever"}
+```
+
+A successful backup captures the files present at that time. A file removed from
+the source remains available through any retained snapshot that captured it.
+Choose the backup frequency to capture the data you need, and keep a separately
+managed copy plus the repository password for long-term recovery.
+
+For selective retention, give the profile a stable `scope_tag` that is unique
+within the repository. The runner adds it to new backups. This example keeps
+14 daily, 8 weekly and 12 monthly restore points, and keeps every snapshot with
+the `archive` protection tag.
+
+```json
+"retention": {
+  "mode": "policy",
+  "scope_tag": "workstation-project",
+  "keep_daily": 14,
+  "keep_weekly": 8,
+  "keep_monthly": 12,
+  "keep_tags": ["archive"]
+}
+```
+
+Use the same `scope_tag` and `host` across runs. You can set a `scope_tag` in
+`forever` mode to identify those backups before changing policy later. When a
+scope tag is first introduced, existing snapshots without that tag stay outside
+the policy. The counts are positive integers. `keep_last`, `keep_hourly` and
+`keep_yearly` are also available. A snapshot is retained if it satisfies any
+configured rule. To pin an existing snapshot in this scope, run
+`restic -r REPOSITORY --password-file PASSWORD_FILE tag --add archive SNAPSHOT_ID`.
+Use the new ID shown by `restic snapshots` for later restores.
+
+```text
+python backup.py --config /absolute/path/to/profile.json --retention
+python backup.py --config /absolute/path/to/profile.json --retention --apply
+```
+
+The first command previews changes. Review the candidates and verify the
+backups you plan to retain before using `--apply`. restic can save an incomplete
+snapshot before a backup reports a failure. Both commands leave snapshots alone
+in `forever` mode. Applying a policy removes snapshot records for its scope.
+Reclaim unreferenced storage separately with `restic prune`, which operates on
+the repository as a whole. [restic retention and pruning](https://restic.readthedocs.io/en/stable/060_forget.html)
+
 ## Profile keys
 
 - `sources` sets absolute directory paths. The password file, log directory
@@ -130,6 +193,7 @@ ExecStart=/usr/bin/python3 /opt/vss-restic-backup/backup.py --config /etc/restic
   a temporary directory.
 - `log_directory` defaults to a `logs` subdirectory beside the profile.
 - `btrfs_snapshot_directory` applies to Btrfs mode only.
+- `retention` sets the optional policy. The default is `forever`.
 
 ## Verify a restore
 
