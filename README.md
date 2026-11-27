@@ -79,12 +79,13 @@ Get-ScheduledTaskInfo -TaskName 'Restic-Workstation'
 
 Pass one local time for a daily backup or multiple times for more frequent
 backups. To change an existing task, edit its triggers in Task Scheduler.
-The default task runs while the account is signed in. Add `-RunWhenLoggedOff`
-for Task Scheduler password logon. The prompt asks for the Windows account
-password. For cloud storage use a restic backend or rclone remote available to
-that account. Drive letters created by a desktop sync app can be unavailable
-in a scheduled session. After the test task finishes, inspect its last result
-and the runner's log.
+By default, the task uses Task Scheduler password logon so it runs even when
+the account is logged off; the prompt asks for the Windows account password.
+Add `-RunOnlyWhenLoggedOn` to run only while the account is signed in
+(interactive logon, no password prompt). For cloud storage use a restic backend
+or rclone remote available to that account. Drive letters created by a desktop
+sync app can be unavailable in a scheduled session. After the test task
+finishes, inspect its last result and the runner's log.
 
 ## Linux
 
@@ -126,8 +127,8 @@ Persistent=true
 
 ## Retention
 
-Backups and retention run as separate commands. To keep all restore points
-indefinitely, use this profile setting. Omitting `retention` has the same effect.
+To keep all restore points indefinitely, use this profile setting. Omitting
+`retention` has the same effect.
 
 ```json
 "retention": {"mode": "forever"}
@@ -139,7 +140,11 @@ Choose the backup frequency to capture the data you need, and keep a separately
 managed copy plus the repository password for long-term recovery.
 
 For selective retention, give the profile a stable `scope_tag` that is unique
-within the repository. The runner adds it to new backups. This example keeps
+within the repository. The runner adds it to new backups. In `policy` mode,
+after a clean backup (exit code 0, not `--dry-run`), the runner automatically
+applies retention and prunes unreferenced data (`restic forget --prune`) by
+default. Set `"auto_apply": false` to skip automatic retention after backups,
+or `"prune": false` to run `restic forget` without `--prune`. This example keeps
 7 daily, 4 weekly and 12 monthly restore points, the latest snapshot from every
 year with a backup, and every snapshot with the `archive` protection tag.
 
@@ -151,7 +156,9 @@ year with a backup, and every snapshot with the `archive` protection tag.
   "keep_weekly": 4,
   "keep_monthly": 12,
   "keep_yearly": "unlimited",
-  "keep_tags": ["archive"]
+  "keep_tags": ["archive"],
+  "auto_apply": true,
+  "prune": true
 }
 ```
 
@@ -172,12 +179,13 @@ python backup.py --config /absolute/path/to/profile.json --retention
 python backup.py --config /absolute/path/to/profile.json --retention --apply
 ```
 
-The first command previews changes. Review the candidates and verify the
-backups you plan to retain before using `--apply`. restic can save an incomplete
-snapshot before a backup reports a failure. Both commands leave snapshots alone
-in `forever` mode. Applying a policy removes snapshot records for its scope.
-Reclaim unreferenced storage separately with `restic prune`, which operates on
-the repository as a whole. [restic retention and pruning](https://restic.readthedocs.io/en/stable/060_forget.html)
+The first command previews changes (`--dry-run`, without pruning). Review the
+candidates and verify the backups you plan to retain before using `--apply` or
+enabling `auto_apply`. restic can save an incomplete snapshot before a backup
+reports a failure (exit code 3 skips automatic retention). Both commands leave
+snapshots alone in `forever` mode. Applying a policy removes snapshot records
+for its scope and, unless `"prune": false`, reclaims unreferenced storage on the
+repository as a whole. [restic retention and pruning](https://restic.readthedocs.io/en/stable/060_forget.html)
 
 ## Profile keys
 

@@ -169,11 +169,77 @@ class BackupCliTests(unittest.TestCase):
         base = {"mode": "policy", "scope_tag": "project", "keep_last": 3}
         for changes in ({"scope_tag": ""}, {"keep_last": True}, {"keep_last": 0},
                         {"keep_last": "unlimited"}, {"keep_yearly": "unlimitted"},
-                        {"scope_tag": "project,unrelated"}):
+                        {"scope_tag": "project,unrelated"},
+                        {"auto_apply": "true"}, {"prune": 1}):
             with self.subTest(changes=changes):
                 self.config["retention"] = base | changes
                 self.assertNotEqual(self.run_cli("--retention", "--apply").returncode, 0)
+        for key in ("auto_apply", "prune"):
+            with self.subTest(forever_key=key):
+                self.config["retention"] = {"mode": "forever", key: False}
+                self.assertNotEqual(self.run_cli().returncode, 0)
         self.assertEqual(self.calls(), [])
+
+    def test_policy_auto_applies_and_prunes_after_successful_backup(self):
+        self.config.update(
+            host="test-host",
+            retention={"mode": "policy", "scope_tag": "project", "keep_daily": 14},
+        )
+        self.assert_success(self.run_cli())
+        backup_call, forget_call = self.calls()
+        self.assertIn("backup", backup_call["args"])
+        self.assertIn("forget", forget_call["args"])
+        self.assertIn("--prune", forget_call["args"])
+        self.assertNotIn("--dry-run", forget_call["args"])
+        self.assert_value(forget_call["args"], ["--keep-daily"], "14")
+        self.assert_value(forget_call["args"], ["--tag"], "project")
+
+    def test_policy_can_disable_prune_or_auto_apply(self):
+        self.config.update(
+            host="test-host",
+            retention={"mode": "policy", "scope_tag": "project", "keep_daily": 14, "prune": False},
+        )
+        self.assert_success(self.run_cli())
+        backup_call, forget_call = self.calls()
+        self.assertIn("backup", backup_call["args"])
+        self.assertIn("forget", forget_call["args"])
+        self.assertNotIn("--prune", forget_call["args"])
+
+        self.calls_path.unlink()
+        self.config["retention"]["auto_apply"] = False
+        self.assert_success(self.run_cli())
+        self.one_backup_call()
+
+    def test_policy_skips_auto_apply_on_dry_run_and_incomplete_backup(self):
+        self.config.update(
+            host="test-host",
+            retention={"mode": "policy", "scope_tag": "project", "keep_daily": 14},
+        )
+        self.assert_success(self.run_cli("--dry-run"))
+        self.assertIn("--dry-run", self.one_backup_call()["args"])
+
+        self.calls_path.unlink()
+        result = self.run_cli(native_exit=3)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.one_backup_call()
+
+    def test_retention_apply_respects_prune_setting(self):
+        self.config.update(
+            host="test-host",
+            retention={"mode": "policy", "scope_tag": "project", "keep_daily": 14},
+        )
+        self.assert_success(self.run_cli("--retention", "--apply"))
+        (call,) = self.calls()
+        self.assertIn("forget", call["args"])
+        self.assertIn("--prune", call["args"])
+        self.assertNotIn("--dry-run", call["args"])
+
+        self.calls_path.unlink()
+        self.config["retention"]["prune"] = False
+        self.assert_success(self.run_cli("--retention", "--apply"))
+        (call,) = self.calls()
+        self.assertIn("forget", call["args"])
+        self.assertNotIn("--prune", call["args"])
 
     def test_partial_backup_is_reported_as_exit_code_three(self):
         result = self.run_cli(native_exit=3)
@@ -220,6 +286,19 @@ class VssReportTests(unittest.TestCase):
         report.observe(r"VSS error: snapshot failed")
         with self.assertRaisesRegex(backup.BackupError, "live reads"):
             report.verify({"c:\\"})
+
+    def test_ignores_unrelated_mountpoints_but_rejects_overlapping_ones(self):
+        report = backup.VssReport([r"D:\labscript"])
+        report.observe(r"successfully created snapshot for [d:\]")
+        report.observe(r" - d:\googledrive\ (not snapshotted)")
+        report.observe(r" - d:\labscript2\ (not snapshotted)")
+        report.verify({"d:\\"})
+
+        nested = backup.VssReport([r"D:\labscript"])
+        nested.observe(r"successfully created snapshot for [d:\]")
+        nested.observe(r" - d:\labscript\submount\ (not snapshotted)")
+        with self.assertRaisesRegex(backup.BackupError, "live reads"):
+            nested.verify({"d:\\"})
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Tests the Linux snapshot workflow")

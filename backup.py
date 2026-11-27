@@ -9,7 +9,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import signal
@@ -33,6 +33,8 @@ class Retention:
     scope_tag: Optional[str]
     keep_counts: dict[str, int | str]
     keep_tags: list[str]
+    auto_apply: bool = False
+    prune: bool = False
 
 
 @dataclass
@@ -65,7 +67,7 @@ def load_retention(data):
     if not isinstance(data, dict):
         raise BackupError("retention must be a JSON object.")
     keep_keys = {f"keep_{period}" for period in KEEP_PERIODS}
-    unknown = data.keys() - keep_keys - {"mode", "scope_tag", "keep_tags"}
+    unknown = data.keys() - keep_keys - {"mode", "scope_tag", "keep_tags", "auto_apply", "prune"}
     if unknown:
         raise BackupError("Unknown retention keys: " + ", ".join(sorted(unknown)))
     mode = data.get("mode", "forever")
@@ -78,9 +80,9 @@ def load_retention(data):
         raise BackupError("retention.scope_tag must be a nonempty tag using letters, digits, ., _, or -.")
     configured_counts = data.keys() & keep_keys
     if mode == "forever":
-        if configured_counts or "keep_tags" in data:
-            raise BackupError("Remove keep_* fields for forever retention.")
-        return Retention(mode, scope, {}, [])
+        if configured_counts or (data.keys() & {"keep_tags", "auto_apply", "prune"}):
+            raise BackupError("Remove keep_*, keep_tags, auto_apply, and prune fields for forever retention.")
+        return Retention(mode, scope, {}, [], False, False)
     if not scope or not configured_counts:
         raise BackupError("Policy retention requires a scope_tag and at least one keep count.")
     counts = {}
@@ -100,7 +102,13 @@ def load_retention(data):
         for tag in tags
     ):
         raise BackupError("retention.keep_tags must list individual protection tags other than the scope tag.")
-    return Retention(mode, scope, counts, tags)
+    auto_apply = data.get("auto_apply", True)
+    if type(auto_apply) is not bool:
+        raise BackupError("retention.auto_apply must be a boolean.")
+    prune = data.get("prune", True)
+    if type(prune) is not bool:
+        raise BackupError("retention.prune must be a boolean.")
+    return Retention(mode, scope, counts, tags, auto_apply, prune)
 
 
 def load_profile(config):
@@ -202,8 +210,16 @@ def windows_source_volumes(sources):
     return volumes
 
 
+def windows_paths_overlap(first, second):
+    a = PureWindowsPath(str(first).casefold()).parts
+    b = PureWindowsPath(str(second).casefold()).parts
+    n = min(len(a), len(b))
+    return n > 0 and a[:n] == b[:n]
+
+
 class VssReport:
-    def __init__(self):
+    def __init__(self, sources=()):
+        self.sources = list(sources)
         self.volumes = set()
         self.failed = False
         self.cleanup_failed = False
@@ -212,7 +228,11 @@ class VssReport:
         result = re.fullmatch(r"successfully created snapshot for \[([a-z]:[\\/])\]", line.strip(), re.I)
         if result:
             self.volumes.add(result[1].replace("/", "\\").casefold())
-        if re.search(r"\bvss error\b|failed to create snapshot|\(not snapshotted\)", line, re.I):
+        mountpoint = re.fullmatch(r"\s*-\s+(.+?)\s+\(not snapshotted\)\s*", line, re.I)
+        if mountpoint:
+            if not self.sources or any(windows_paths_overlap(source, mountpoint[1]) for source in self.sources):
+                self.failed = True
+        elif re.search(r"\bvss error\b|failed to create snapshot|\(not snapshotted\)", line, re.I):
             self.failed = True
         if "failed to delete vss snapshot" in line.casefold():
             self.cleanup_failed = True
@@ -347,7 +367,7 @@ def run_backup(profile, log, *, dry_run=False):
             return invoke_restic(profile, ["."], log, dry_run=dry_run, cwd=snapshot)
     if profile.snapshot == "vss":
         volumes = windows_source_volumes(profile.sources)
-        report = VssReport()
+        report = VssReport(profile.sources)
         result = invoke_restic(profile, profile.sources, log, dry_run=dry_run, vss=report)
         if result == 0:
             report.verify(volumes)
@@ -368,6 +388,8 @@ def run_retention(profile, log, *, apply=False):
     args = ["forget", "--host", snapshot_host(profile), "--tag", ",".join(tags), "--group-by", group]
     if not apply:
         args.append("--dry-run")
+    elif retention.prune:
+        args.append("--prune")
     for period, count in retention.keep_counts.items():
         args.extend([f"--keep-{period}", str(count)])
     for tag in retention.keep_tags:
@@ -414,6 +436,14 @@ def main():
                     code = run_retention(profile, log, apply=args.apply)
                 else:
                     code = run_backup(profile, log, dry_run=args.dry_run)
+                    if (
+                        code == 0
+                        and not args.dry_run
+                        and profile.retention.mode == "policy"
+                        and profile.retention.auto_apply
+                    ):
+                        log("Applying retention policy after backup...")
+                        code = run_retention(profile, log, apply=True)
             except (BackupError, OSError, subprocess.CalledProcessError) as error:
                 log(f"ERROR: {error}")
                 return 1

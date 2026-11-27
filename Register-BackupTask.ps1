@@ -17,7 +17,7 @@ param(
     [ValidatePattern('^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')]
     [string[]]$DailyAt,
 
-    [switch]$RunWhenLoggedOff
+    [switch]$RunOnlyWhenLoggedOn
 )
 
 Set-StrictMode -Version Latest
@@ -69,13 +69,13 @@ $options = @{
 }
 
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-if ($RunWhenLoggedOff) {
+if ($RunOnlyWhenLoggedOn) {
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask @options -Principal $principal
+} else {
     $credential = Get-Credential -UserName $user -Message 'Enter the Windows password for the account that runs the backup.'
     if ($null -eq $credential -or $credential.UserName -ine $user -or $credential.Password.Length -eq 0) {
         throw "Provide a password for the current Windows account ($user)."
     }
     Register-ScheduledTask @options -User $user -Password ($credential.GetNetworkCredential().Password) -RunLevel Highest
-} else {
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-    Register-ScheduledTask @options -Principal $principal
 }
