@@ -1,0 +1,12 @@
+[Unit]
+Description=Serve the backup dashboard and take the limits entered on it
+After=network-online.target
+
+[Service]
+# Port 8780, without authentication: the page lists host, user and folder
+# names. Open the port in the firewall for the lab network only.
+ExecStart=/usr/bin/python3 %h/.local/share/backup-monitor/dashboard_server.py --port 8780
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

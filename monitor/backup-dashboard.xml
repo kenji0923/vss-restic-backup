@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  firewalld service for the dashboard that backup-monitor-web.service serves
+  on port 8780 (install.sh -w). The page has no authentication: open the
+  port for the lab network only. Copy this file to /etc/firewalld/services/
+  and enable the service in that network's zone, for example with
+  firewalld/open-ports.sh of linux-setup
+  (https://github.com/kenji0923/linux-setup), where this repository is the
+  submodule backup/vss-restic-backup:
+    firewalld/open-ports.sh -z internal \
+      -s backup/vss-restic-backup/monitor/backup-dashboard.xml
+  or by hand: copy this file to /etc/firewalld/services/, reload firewalld,
+  add the service backup-dashboard to the zone permanently and reload again.
+-->
+<service>
+  <short>Backup dashboard</short>
+  <description>Dashboard of the restic backups (vss-restic-backup monitor), served without authentication.</description>
+  <port protocol="tcp" port="8780"/>
+</service>

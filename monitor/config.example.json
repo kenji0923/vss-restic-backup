@@ -1,0 +1,32 @@
+{
+  "hosts": [
+    "micro0",
+    "micro1",
+    "micro2",
+    "gen0",
+    "gen1"
+  ],
+  "local": {
+    "host": "linux0",
+    "profiles": "~/.config/restic-backup/*.json"
+  },
+  "max_age_hours": 26,
+  "password_file": "~/.config/backup-monitor/repository.pw",
+  "rclone_config": "~/.config/backup-monitor/rclone.conf",
+  "teams_webhook_url_file": "~/.config/backup-monitor/teams-webhook-url",
+  "ignore": {
+    "*": [
+      "C:\\labtime",
+      "C:\\local",
+      "C:\\Users\\LabTimeNTP",
+      "C:\\Users\\WsiAccount",
+      "GoogleDriveFS",
+      "Autodesk",
+      "Xilinx",
+      "Espressif",
+      "ThorlabsSDK",
+      "DLCpro_*",
+      "Rigol_AWG"
+    ]
+  }
+}

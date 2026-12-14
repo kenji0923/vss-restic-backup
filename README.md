@@ -224,3 +224,62 @@ restic select the previous run from the same source even when that path changes.
 Use the same host and tags for consecutive runs. [restic backup paths and parent selection](https://restic.readthedocs.io/en/stable/040_backup.html)
 
 Run the offline tests on Linux with `python3 -m unittest discover -s tests -v`.
+
+## Monitor
+
+`monitor/backup_monitor.py` checks the backups of several Windows machines
+from a Linux host and posts the result to a Microsoft Teams channel. It logs
+in to each machine over ssh, reads every profile in
+`C:\ProgramData\restic-backup`, the scheduled task that runs it and the log of
+its last real backup. With the repository password and rclone configuration,
+it also asks each repository for its latest snapshot, which confirms
+independently that the data arrived. A profile is ok when its last backup
+ended with exit code 0 and, where checked, the repository has a snapshot,
+both within `max_age_hours` (default 26); a warning with exit code 3 (a
+snapshot saved without some unreadable files); otherwise failed. The Teams
+message lists every profile and the changes since the previous run.
+
+Backups of the monitoring machine itself, run by systemd user timers
+(`local` in the configuration), are checked from their profiles, logs and
+timers in the same way, without ssh.
+
+It also lists the folders at the top of each local drive, in `C:\Users` and
+in the backed-up user folders, and marks each as backed up, partly backed
+up, excluded, ignored or not backed up. Folders not backed up give the host
+a warning (`<host>-folders`); list the ones that need no backup under
+`ignore` in the configuration (see `config.example.json`; Windows system
+folders are ignored already). Each run writes a dashboard,
+`~/.local/state/backup-monitor/www/index.html`, with every profile, its
+recent history, the schedule, settings and sizes of each profile, the
+space at each destination and the folder lists; `install.sh -w` serves it
+on port 8780 without authentication, for the lab network
+(`dashboard_server.py`). A Google shared drive does not report its free
+space: the monitor counts its use with `rclone size`, and its storage limit
+is entered on the dashboard (stored in `~/.config/backup-monitor/limits.json`).
+Less than 10% free gives a warning.
+
+Teams is set up on the dashboard too: the webhook URL (stored, never shown
+again), how often the report with every check goes out (every day, on
+weekdays, on Mondays or never), and alerts, sent at the morning run only
+when a check of a chosen kind is new: a failed backup, little space at a
+destination, unreadable files or folders not backed up (optionally every day
+while it lasts). A button sends a test message. `monitor/backup-dashboard.xml`
+is a firewalld service for that port; its comment says how to enable it.
+
+`monitor/install.sh` installs it as a systemd user service with a timer at
+08:00. Run it as the account that will run the monitor. That account needs
+ssh keys without passphrase for the Windows machines, and lingering so that
+the timer runs while it is logged out.
+
+```text
+monitor/install.sh -s gen0 -t -w     # secrets from gen0, Teams URL, dashboard
+systemctl --user start backup-monitor.service
+journalctl --user -u backup-monitor -e
+python3 ~/.local/share/backup-monitor/backup_monitor.py --no-teams   # check by hand
+```
+
+For the Teams URL, add the workflow "Post to a channel when a webhook
+request is received" to the channel (Workflows app) and copy its URL. The
+URL, the password and rclone.conf are stored in `~/.config/backup-monitor`
+with mode 600; keep them out of the repository.
+

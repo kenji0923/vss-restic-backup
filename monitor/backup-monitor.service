@@ -1,0 +1,12 @@
+[Unit]
+Description=Check the restic backups of the Windows machines
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/backup-monitor/backup_monitor.py
+# 1 and 2 report warnings and failed backups, which go to Teams; the unit
+# fails only when the monitor itself does.
+SuccessExitStatus=1 2
+TimeoutStartSec=1h
