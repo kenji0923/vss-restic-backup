@@ -109,7 +109,12 @@ Choose the mode for the source filesystem and the consistency requirement.
 
 For periodic runs, set the systemd service's `ExecStart=` to the following
 command with your installed paths and connect the service to a timer. Run it
-as the account with source, repository and snapshot permissions.
+as the account with source, repository and snapshot permissions: a system
+service run by root reads every file, including other users' private ones.
+Logs are readable only by the account that runs the backup. To let a monitor
+that runs as another user read them, set `log_group` to a group of that
+user: the log directory becomes `750` and the logs `640`, owned by that
+group.
 
 ```ini
 ExecStart=/usr/bin/python3 /opt/vss-restic-backup/backup.py --config /etc/restic-backup/profile.json
@@ -200,6 +205,16 @@ repository as a whole. [restic retention and pruning](https://restic.readthedocs
   scheduled deployments.
 - `host` optionally sets the host name in restic snapshots. It defaults to
   restic's host selection.
+- `log_group` (Linux) optionally sets a group that may read the logs.
+- `options` is an optional array of restic extended options, `key=value`,
+  passed as `-o key=value` to every restic command of the profile, such as
+  `sftp.command` on Linux. On Windows, restic 0.20 hangs when it runs
+  Windows' OpenSSH for an `sftp:` repository; reach an ssh server there
+  through rclone's own sftp client instead, with an `rclone:REMOTE:/path`
+  repository and an rclone configuration of the task's own:
+  `"rclone.args=serve restic --stdio --config C:/ProgramData/restic-backup/ssh/rclone.conf"`.
+  Write paths in an option with forward slashes and without spaces: restic
+  splits the value at spaces and treats a backslash as an escape character.
 - `tags` and `excludes` are optional arrays of strings. Excludes use restic
   patterns. In Btrfs mode, prefer name-based patterns because restic reads from
   a temporary directory.
@@ -239,9 +254,12 @@ both within `max_age_hours` (default 26); a warning with exit code 3 (a
 snapshot saved without some unreadable files); otherwise failed. The Teams
 message lists every profile and the changes since the previous run.
 
-Backups of the monitoring machine itself, run by systemd user timers
-(`local` in the configuration), are checked from their profiles, logs and
-timers in the same way, without ssh.
+Backups of Linux machines, run by systemd system or user timers, are checked
+from their profiles, logs and timers in the same way: the monitoring machine
+itself without ssh (`local` in the configuration), others over ssh
+(`linux_hosts`). The profiles are looked for in `/etc/restic-backup` and
+`~/.config/restic-backup` of the ssh user. For a backup run by root, the
+logs must be readable by that user (`log_group`).
 
 It also lists the folders at the top of each local drive, in `C:\Users` and
 in the backed-up user folders, and marks each as backed up, partly backed
@@ -256,7 +274,21 @@ on port 8780 without authentication, for the lab network
 (`dashboard_server.py`). A Google shared drive does not report its free
 space: the monitor counts its use with `rclone size`, and its storage limit
 is entered on the dashboard (stored in `~/.config/backup-monitor/limits.json`).
+For an `sftp:` repository the monitor runs a short script on the host over
+ssh: `df` of the repository's file system by default, or, with
+`"destination_space": {"<ssh host>": "vast-quota"}`, the group quota of
+FASRC lab storage such as `/n/holylabs` (where `df` shows the whole file
+system), or `df` where FASRC's VAST quota file has no quota for the path.
 Less than 10% free gives a warning.
+
+The monitor reads the repository of each profile from the profile itself,
+so it follows a repository that moves once the profiles are deployed again.
+A Windows profile's `rclone:<ssh host>:/<path>` repository whose ssh host is
+listed in `destination_space` is opened as `sftp:<ssh host>:/<path>`.
+It runs restic with its own settings, not with the profile's `options`: an
+`sftp:` repository must be reachable under the same ssh host name from the
+monitoring account (its `~/.ssh/config`), with a key that the server
+accepts.
 
 Teams is set up on the dashboard too: the webhook URL (stored, never shown
 again), how often the report with every check goes out (every day, on

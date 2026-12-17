@@ -7,9 +7,11 @@
     "gen1"
   ],
   "local": {
-    "host": "linux0",
-    "profiles": "~/.config/restic-backup/*.json"
+    "host": "linux0"
   },
+  "linux_hosts": [
+    "linux1"
+  ],
   "max_age_hours": 26,
   "password_file": "~/.config/backup-monitor/repository.pw",
   "rclone_config": "~/.config/backup-monitor/rclone.conf",
@@ -28,5 +30,8 @@
       "DLCpro_*",
       "Rigol_AWG"
     ]
+  },
+  "destination_space": {
+    "restic-fasrc": "vast-quota"
   }
 }

@@ -4,7 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
@@ -50,6 +50,8 @@ class Profile:
     excludes: list[str]
     btrfs_snapshot_directory: Optional[Path]
     retention: Retention
+    log_group: Optional[int] = None
+    options: list[str] = field(default_factory=list)
 
 
 def absolute_path(value, name):
@@ -182,13 +184,28 @@ def load_profile(config):
     tags = strings("tags")
     if any("," in tag for tag in tags):
         raise BackupError("List each tag separately without commas.")
+    log_group = None
+    if "log_group" in data:
+        if not linux:
+            raise BackupError("log_group is available on Linux only.")
+        import grp
+        try:
+            log_group = grp.getgrnam(string("log_group")).gr_gid
+        except KeyError:
+            raise BackupError(f"log_group: no group {data['log_group']!r}.") from None
+    # restic's extended options (-o key=value), for every restic command,
+    # such as sftp.command or rclone.args for a configuration of the
+    # backup's own.
+    options = strings("options")
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]+=.*", option, re.S) for option in options):
+        raise BackupError("options must be restic options of the form key=value, such as sftp.args=-F /path.")
     restic = shutil.which(string("restic", "restic"))
     if restic is None:
         raise BackupError("restic executable was not found. Set restic to its absolute path.")
     return Profile(
         repository, password_file, sources, snapshot, os.path.abspath(restic),
         log_directory, string("host") if "host" in data else None, tags, strings("excludes"), stage,
-        load_retention(data.get("retention", {})),
+        load_retention(data.get("retention", {})), log_group, options,
     )
 
 
@@ -301,7 +318,10 @@ def btrfs_snapshot(profile, log):
 
 
 def call_restic(profile, command, log, *, cwd=None, observe=None):
-    args = [profile.restic, "-r", profile.repository, "--password-file", str(profile.password_file), *command]
+    args = [profile.restic, "-r", profile.repository, "--password-file", str(profile.password_file)]
+    for option in profile.options:
+        args.extend(["-o", option])
+    args.extend(command)
     # The profile specifies both the repository and the password source.
     env = os.environ.copy()
     env.pop("RESTIC_REPOSITORY_FILE", None)
@@ -414,11 +434,22 @@ def main():
     config = args.config.resolve()
     try:
         profile = load_profile(config)
-        profile.log_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The logs are private unless log_group may read them, for a
+        # monitor that runs as another user than the backup.
+        group = profile.log_group
+        profile.log_directory.mkdir(mode=0o700 if group is None else 0o750,
+                                    parents=True, exist_ok=True)
+        if group is not None:
+            os.chown(profile.log_directory, -1, group)
+            profile.log_directory.chmod(0o750)
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         log_path = profile.log_directory / f"{config.stem}-{timestamp}-{os.getpid()}.log"
         def private_log(path, flags):
-            return os.open(path, flags, 0o600)
+            descriptor = os.open(path, flags, 0o600 if group is None else 0o640)
+            if group is not None:
+                os.fchown(descriptor, -1, group)
+                os.fchmod(descriptor, 0o640)
+            return descriptor
 
         with open(log_path, "x", encoding="utf-8", errors="backslashreplace",
                   buffering=1, opener=private_log) as handle:

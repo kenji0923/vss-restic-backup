@@ -51,10 +51,24 @@ Configuration, JSON (default ~/.config/backup-monitor/config.json):
   restic           restic executable, default restic
   dashboard_url    address of the dashboard for a button in Teams messages,
                    such as http://192.168.1.5:8780/
-  local            backups of this machine, run by systemd user timers:
-                   {"host": "linux0", "profiles":
-                   "~/.config/restic-backup/*.json"}; a profile's timer is
-                   the one whose service names the profile file
+  local            backups of this machine, run by systemd system or user
+                   timers: {"host": "linux0"}; "profiles" sets the
+                   pattern of the profile files, one or a list, default
+                   /etc/restic-backup/*.json and
+                   ~/.config/restic-backup/*.json. A profile's timer is
+                   the one whose service names the profile file. Logs of
+                   root's backups are read with log_group in the profile.
+  linux_hosts      ssh names of other Linux machines, checked like local
+  destination_space  how to tell the space of an sftp: destination, per ssh
+                   host name: "df" (default: df on the repository's file
+                   system) or "vast-quota" (FASRC lab storage such as
+                   /n/holylabs: the quota of the group that owns the
+                   repository, from FASRC's VAST quota file, which is
+                   updated every few minutes, and df where that file has
+                   no quota for the path, such as /n/lab_storage):
+                   {"restic-fasrc": "vast-quota"}. A Windows profile's
+                   rclone:<ssh host>:/<path> repository with one of these
+                   ssh hosts is opened as sftp:<ssh host>:/<path>.
   ignore           folders that need no backup, per host name or "*" for
                    all: {"gen1": ["C:\\Xilinx"], "*": ["GoogleDriveFS"]};
                    a pattern without \\ matches the folder name, * and **
@@ -67,8 +81,10 @@ import argparse
 import base64
 import datetime
 import json
+import shlex
 import glob
 import html
+import inspect
 import os
 import re
 import shutil
@@ -370,6 +386,58 @@ def DestinationSpace(remote, config):
   return {'used': used, 'limit': None, 'free': None, 'counted': True}
 
 
+# Runs on the sftp host with the repository path as argv[1]; prints
+# {"used", "total"} in bytes.
+kSpaceScripts = {
+    'df': r"""
+import json, os, sys
+s = os.statvfs(sys.argv[1])
+print(json.dumps({'used': (s.f_blocks - s.f_bfree) * s.f_frsize,
+                  'total': s.f_blocks * s.f_frsize}))
+""",
+    'vast-quota': r"""
+import grp, json, os, sys
+path = sys.argv[1]
+gid = os.stat(path).st_gid
+name = grp.getgrgid(gid).gr_name
+try:
+  with open('/n/holylabs/rc_admin/vast_quota_data/vast-quotas.json') as f:
+    quotas = json.load(f)
+except (OSError, ValueError):
+  quotas = []
+for q in quotas:
+  entity = q.get('entity') or {}
+  if (q.get('path') and path.startswith('/n' + q['path'] + '/')
+      and entity.get('identifier') in (name, str(gid))):
+    print(json.dumps({'used': q['used_capacity'], 'total': q['hard_limit']}))
+    break
+else:
+  # No VAST quota for the path (lab storage of another kind, possibly
+  # /n/lab_storage): the size of its file system, as df tells.
+  s = os.statvfs(path)
+  print(json.dumps({'used': (s.f_blocks - s.f_bfree) * s.f_frsize,
+                    'total': s.f_blocks * s.f_frsize}))
+""",
+}
+
+
+def SftpSpace(host, path, config):
+  """Returns {used, limit, free, counted} in bytes for the file system of an
+  sftp: repository, by running a short Python script on the host over ssh
+  (destination_space chooses which)."""
+  method = (config.get('destination_space') or {}).get(host, 'df')
+  run = subprocess.run(
+      ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host,
+       'python3 -c ' + shlex.quote(kSpaceScripts[method]) + ' '
+       + shlex.quote(path)],
+      capture_output=True, text=True, timeout=120)
+  if run.returncode != 0:
+    raise ValueError(run.stderr.strip())
+  space = json.loads(run.stdout.strip().splitlines()[-1])
+  return {'used': space['used'], 'limit': space['total'],
+          'free': space['total'] - space['used'], 'counted': False}
+
+
 def ApplyLimits(destinations, limits):
   """Sets the limit and free space of the counted destinations."""
   for remote, space in destinations.items():
@@ -436,12 +504,18 @@ def Details(item, latest, config, destinations):
       details['repository_size'] = RepositorySize(item['repository'], config)
     except (subprocess.TimeoutExpired, ValueError):
       pass
-    remote = item['repository'].split(':')[1] \
-        if item['repository'].startswith('rclone:') else None
+    repository = item['repository']
+    kind = repository.split(':')[0]
+    remote = repository.split(':')[1] if kind in ('rclone', 'sftp') else None
     if remote and remote not in destinations:
       try:
-        destinations[remote] = DestinationSpace(remote, config)
-      except (subprocess.TimeoutExpired, ValueError, FileNotFoundError):
+        if kind == 'sftp':
+          destinations[remote] = SftpSpace(
+              remote, repository.split(':', 2)[2], config)
+        else:
+          destinations[remote] = DestinationSpace(remote, config)
+      except (subprocess.TimeoutExpired, ValueError, KeyError,
+              FileNotFoundError):
         destinations[remote] = {'used': None, 'limit': None, 'free': None,
                                 'counted': False}
     details['destination'] = remote
@@ -474,21 +548,35 @@ def ParseLog(path):
       'error_count': len(errors), 'errors': errors[:3]}
 
 
-def Systemctl(*args):
-  run = subprocess.run(['systemctl', '--user', *args], capture_output=True,
-                       text=True, timeout=60)
+# Where the profiles of a Linux machine are: run by root with system
+# timers, or by a user with user timers.
+kLinuxProfiles = ['/etc/restic-backup/*.json', '~/.config/restic-backup/*.json']
+kUnitDirectories = (('/etc/systemd/system', False),
+                    ('~/.config/systemd/user', True))
+
+
+def Systemctl(*args, user=True):
+  run = subprocess.run(['systemctl', *(['--user'] if user else []), *args],
+                       capture_output=True, text=True, timeout=60)
   return run.stdout
 
 
-def LocalProbe(pattern):
-  """The profiles of this machine, run by systemd user timers: the answer
-  of Probe() for them, without the folder list."""
-  units = os.path.expanduser('~/.config/systemd/user')
-  timers = {t['activates']: t for t in json.loads(
-      Systemctl('list-timers', '--all', '--output=json') or '[]')}
+def LocalProbe(patterns):
+  """The profiles of this machine, run by systemd system or user timers: the
+  answer of Probe() for them, without the folder list. patterns: glob
+  patterns of the profile files, one or a list."""
+  if isinstance(patterns, str):
+    patterns = [patterns]
+  timers = {}
+  for _, user in kUnitDirectories:
+    timers[user] = {t['activates']: t for t in json.loads(
+        Systemctl('list-timers', '--all', '--output=json', user=user) or
+        '[]')}
+  paths = sorted({path for pattern in patterns
+                  for path in glob.glob(os.path.expanduser(pattern))})
   profiles = []
   sources = []
-  for path in sorted(glob.glob(os.path.expanduser(pattern))):
+  for path in paths:
     with open(path) as f:
       p = json.load(f)
     name = os.path.splitext(os.path.basename(path))[0]
@@ -503,17 +591,27 @@ def LocalProbe(pattern):
             'snapshot': p.get('snapshot'), 'retention': retention,
             'task': None, 'log': None, 'running': False}
     sources += item['sources']
-    for unit in sorted(glob.glob(os.path.join(units, '*.service'))):
-      with open(unit) as f:
-        if path not in f.read().replace('%h', os.path.expanduser('~')):
-          continue
+    candidates = [(os.path.expanduser(directory), unit, user)
+                  for directory, user in kUnitDirectories
+                  for unit in sorted(glob.glob(os.path.join(
+                      os.path.expanduser(directory), '*.service')))]
+    for units, unit, user in candidates:
+      try:
+        with open(unit) as f:
+          text = f.read()
+      except OSError:
+        continue
+      if path not in text.replace('%h', os.path.expanduser('~')):
+        continue
       service = os.path.basename(unit)
-      timer = timers.get(service) or {}
+      timer = timers[user].get(service) or {}
       state = dict(line.split('=', 1) for line in Systemctl(
           'show', service, '-p', 'ActiveState', '-p', 'ExecMainStatus',
-          '-p', 'ExecMainExitTimestampMonotonic').splitlines() if '=' in line)
+          '-p', 'ExecMainExitTimestampMonotonic', user=user).splitlines()
+          if '=' in line)
       timer_name = service[:-len('.service')] + '.timer'
-      enabled = Systemctl('is-enabled', timer_name).strip() == 'enabled'
+      enabled = Systemctl('is-enabled', timer_name,
+                          user=user).strip() == 'enabled'
       schedule = []
       if os.path.exists(os.path.join(units, timer_name)):
         with open(os.path.join(units, timer_name)) as f:
@@ -554,6 +652,41 @@ def LocalProbe(pattern):
       drives[mount or source] = {'drive': mount or source,
                                  'size': usage.total, 'free': usage.free}
   return {'profiles': profiles, 'drives': list(drives.values())}
+
+
+def LinuxProbe(host):
+  """LocalProbe() run on another Linux machine over ssh, as the ssh user."""
+  source = '\n'.join([
+      'import datetime, glob, json, os, re, shutil, subprocess',
+      f'kLinuxProfiles = {kLinuxProfiles!r}',
+      f'kUnitDirectories = {kUnitDirectories!r}',
+      inspect.getsource(ParseLog), inspect.getsource(Systemctl),
+      inspect.getsource(LocalProbe),
+      'print(json.dumps(LocalProbe(kLinuxProfiles)))'])
+  boot = 'import sys,base64;exec(base64.b64decode(sys.stdin.readline()))'
+  run = subprocess.run(
+      ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host,
+       f'python3 -c "{boot}"'],
+      input=base64.b64encode(source.encode()).decode() + '\n',
+      capture_output=True, text=True, timeout=300)
+  if run.returncode != 0:
+    raise RuntimeError(run.stderr.strip().splitlines()[-1] if run.stderr
+                       else f'ssh exit code {run.returncode}')
+  lines = [line for line in run.stdout.splitlines() if line.startswith('{')]
+  if not lines:
+    raise RuntimeError('no answer from the probe')
+  return json.loads(lines[-1])
+
+
+def SshRepository(repository, config):
+  """A Windows profile reaches an ssh server as rclone:<ssh host>:/<path>
+  (restic hangs running Windows' OpenSSH; linux-setup's render_backup.py);
+  this machine opens it as sftp:<ssh host>:/<path> with its own ssh. The
+  ssh hosts are those of destination_space."""
+  match = re.fullmatch(r'rclone:([^:/@\s]+):(/\S*)', repository or '')
+  if match and match[1] in (config.get('destination_space') or {}):
+    return f'sftp:{match[1]}:{match[2]}'
+  return repository
 
 
 def Judge(host, item, snapshots, max_age):
@@ -625,10 +758,13 @@ def Check(config, hosts, only=None):
   cache = {}
   destinations = {}
   probes = [(host, lambda host=host: Probe(host)) for host in hosts]
+  probes += [(host, lambda host=host: LinuxProbe(host))
+             for host in config.get('linux_hosts', [])
+             if only is None or host in only]
   local = config.get('local')
   if local and (only is None or local['host'] in only):
     probes.append((local['host'], lambda: LocalProbe(
-        local.get('profiles', '~/.config/restic-backup/*.json'))))
+        local.get('profiles', kLinuxProfiles))))
   for host, probe in probes:
     try:
       answer = probe()
@@ -643,6 +779,7 @@ def Check(config, hosts, only=None):
                       'status': 'failed', 'summary': 'no profiles',
                       'problems': ['no backup profile found']})
     for item in items:
+      item['repository'] = SshRepository(item.get('repository'), config)
       snapshots = None
       if config.get('password_file') and os.path.exists(
           os.path.expanduser(config['password_file'])):

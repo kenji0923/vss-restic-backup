@@ -264,6 +264,50 @@ class BackupCliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.calls(), [], result.stdout + result.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "log_group is for Linux")
+    def test_log_group_may_read_the_logs(self):
+        import grp
+        self.config["log_group"] = grp.getgrgid(os.getgid()).gr_name
+        self.assert_success(self.run_cli())
+        directory = self.root / "log files"
+        logs = list(directory.glob("*.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(logs[0].stat().st_mode & 0o777, 0o640)
+        self.assertEqual(logs[0].stat().st_gid, os.getgid())
+
+    def test_logs_are_private_without_log_group(self):
+        self.assert_success(self.run_cli())
+        logs = list((self.root / "log files").glob("*.log"))
+        self.assertEqual(logs[0].stat().st_mode & 0o777, 0o600)
+
+    def test_unknown_log_group_fails_without_running_restic(self):
+        self.config["log_group"] = "no-such-group-for-test"
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("log_group", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_options_go_to_every_restic_command_before_it(self):
+        command = "sftp.command=C:/Windows/System32/OpenSSH/ssh.exe -F C:/ssh config/config backup-host -s sftp"
+        self.config["options"] = [command, "sftp.connections=2"]
+        self.config["retention"] = {"mode": "policy", "scope_tag": "scope", "keep_daily": 7}
+        self.assert_success(self.run_cli())
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)   # backup, then forget
+        for call in calls:
+            args = call["args"]
+            verb = next(i for i, a in enumerate(args) if a in ("backup", "forget"))
+            options = [args[i + 1] for i, a in enumerate(args[:verb]) if a == "-o"]
+            self.assertEqual(options, self.config["options"], args)
+
+    def test_malformed_option_fails_without_running_restic(self):
+        self.config["options"] = ["sftp.args"]
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("options", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_missing_source_stops_before_running_restic(self):
         self.config["sources"].append(str(self.root / "missing source"))
         result = self.run_cli()
